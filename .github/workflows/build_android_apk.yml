@@ -1,0 +1,109 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "design/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: "3.41.9"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Accept Android licenses
+        run: yes | flutter doctor --android-licenses || true
+
+      - name: Install Android NDK used by Flutter
+        run: |
+          set -e
+          FLUTTER_ROOT="$(dirname "$(dirname "$(readlink -f "$(command -v flutter)")")")"
+          NDK_VERSION="$(grep -rhoE 'ndkVersion[^0-9]*[0-9]+\.[0-9]+\.[0-9]+' "$FLUTTER_ROOT/packages/flutter_tools/gradle" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+          echo "Flutter NDK version: ${NDK_VERSION:-<auto>}"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -n "$NDK_VERSION" ] && [ -x "$SDKMANAGER" ]; then
+            yes | "$SDKMANAGER" --install "ndk;$NDK_VERSION" "platforms;android-36" "build-tools;36.0.0" >/dev/null || true
+          fi
+
+      - name: Read app version
+        id: version
+        run: |
+          VERSION="$(sed -n 's/^version: \([0-9][0-9.]*\)+.*/\1/p' app/pubspec.yaml)"
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Befrest $VERSION"
+
+      - name: Resolve Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Generate release signing key
+        run: |
+          set -e
+          keytool -genkeypair -v \
+            -keystore app/android/befrest-release.jks \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias befrest \
+            -storepass befrest123 -keypass befrest123 \
+            -dname "CN=Befrest, O=Befrest, C=IR"
+          cat > app/android/key.properties <<EOF
+          storePassword=befrest123
+          keyPassword=befrest123
+          keyAlias=befrest
+          storeFile=$GITHUB_WORKSPACE/app/android/befrest-release.jks
+          EOF
+
+      - name: Build release APKs
+        working-directory: app
+        run: flutter build apk --release --split-per-abi
+
+      - name: Collect APK files
+        run: |
+          set -e
+          mkdir -p dist
+          for apk in app/build/app/outputs/flutter-apk/app-*-release.apk; do
+            [ -e "$apk" ] || continue
+            abi="$(basename "$apk" | sed -E 's/^app-(.*)-release\.apk$/\1/')"
+            cp "$apk" "dist/befrest-${{ steps.version.outputs.value }}-${abi}.apk"
+          done
+          ls -lh dist
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: befrest-apk-${{ steps.version.outputs.value }}-${{ github.run_number }}
+          path: dist/*.apk
+          if-no-files-found: error
